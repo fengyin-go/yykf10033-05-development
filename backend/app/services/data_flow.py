@@ -372,3 +372,88 @@ def run_flow_for_action(module: str, entry_id: int, new_status: str) -> list[dic
 def run_flow_07_default_to_blacklist_credit_freeze(repayment_id: int) -> dict[str, Any] | None:
     """独立调用：违约联动黑名单和授信冻结。"""
     return flow_07_default_to_blacklist_credit_freeze(repayment_id)
+
+
+def _num(value: Any) -> float:
+    try:
+        return round(float(str(value).replace(",", "").strip()), 2)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+# ---------------------------------------------------------------------------
+# Flow-08: 罚息减免核准后自动生成费用管理冲账待办
+# ---------------------------------------------------------------------------
+def flow_08_relief_approved_to_fee_todo(relief_id: int) -> dict[str, Any] | None:
+    """罚息减免(penalty_relief)「已核准」后自动生成费用管理(fee_mgmt)冲账待办。
+
+    触发条件：penalty_relief 状态变更为"已核准"（全额核准或申请人确认后）。
+    执行步骤：
+      1. 读取减免申请，取得核准金额与核准回执。
+      2. 幂等校验：同一核准回执已生成过待办则直接返回原待办，不重复建单。
+      3. 在 fee_mgmt 表创建"待冲账"状态费用单，费用金额同步采用核准金额。
+    返回：冲账待办费用单，未核准或申请不存在则返回 None。
+    """
+    relief = _get_store().find("penalty_relief", relief_id)
+    if relief is None or relief.get("status") != "已核准":
+        return None
+    receipt = str(relief.get("核准回执") or "").strip()
+    rows = _get_store().rows("fee_mgmt")
+    for row in rows:
+        if receipt and str(row.get("核准回执") or "") == receipt:
+            return row
+    entry = {
+        "id": _next_id("fee_mgmt"),
+        "status": "待冲账",
+        "pending": True,
+        "abnormal": False,
+        "关联合同": relief.get("关联合同", ""),
+        "费用类型": "罚息减免冲账",
+        "费用金额": relief.get("核准金额", 0),
+        "收费日期": _today(),
+        "收费方式": "减免冲账",
+        "经办人员": "费用经办",
+        "是否开票": "无需开票",
+        "备注说明": f"罚息减免核准回执{receipt}生成的冲账待办",
+        "核准回执": receipt,
+        "关联罚息单id": relief.get("罚息单id"),
+        "减免申请id": relief_id,
+    }
+    rows.append(entry)
+    return entry
+
+
+# ---------------------------------------------------------------------------
+# Flow-09: 费用冲账入账后回写罚息审批原件
+# ---------------------------------------------------------------------------
+def flow_09_fee_offset_writeback(fee_id: int) -> dict[str, Any] | None:
+    """费用管理(fee_mgmt)冲账入账「已冲账」后回写罚息管理与减免申请。
+
+    触发条件：fee_mgmt 冲账待办状态变更为"已冲账"。
+    执行步骤：
+      1. 读取冲账费用单，取得关联罚息单与减免申请。
+      2. 罚息单"已入账减免"累加本次冲账金额；全部冲减后罚息单置"已减免"。
+      3. 减免申请状态置"已入账"，后续减免按扣减后的余额办理。
+    返回：回写结果摘要，费用单不存在则返回 None。
+    """
+    fee = _get_store().find("fee_mgmt", fee_id)
+    if fee is None:
+        return None
+    amount = _num(fee.get("费用金额"))
+    penalty = _get_store().find("overdue_penalty", int(fee.get("关联罚息单id") or 0))
+    relief = _get_store().find("penalty_relief", int(fee.get("减免申请id") or 0))
+    posted_total = None
+    if penalty is not None:
+        posted_total = round(_num(penalty.get("已入账减免")) + amount, 2)
+        penalty["已入账减免"] = posted_total
+        if posted_total >= _num(penalty.get("罚息金额")):
+            penalty["status"] = "已减免"
+            penalty["pending"] = False
+    if relief is not None:
+        relief["status"] = "已入账"
+        relief["pending"] = False
+    return {
+        "penalty_id": penalty.get("id") if penalty else None,
+        "relief_id": relief.get("id") if relief else None,
+        "posted_total": posted_total,
+    }

@@ -28,6 +28,10 @@
       </span>
     </p>
 
+    <p v-if="domainHints.length" class="domain-hints" data-testid="domain-hints">
+      <span v-for="hint in domainHints" :key="hint" class="hint-item">{{ hint }}</span>
+    </p>
+
     <form class="filter-bar" @submit.prevent="reload">
       <label v-for="field in filterFields" :key="field" class="filter-item">
         <span>{{ field }}</span>
@@ -128,7 +132,14 @@ import {
   runAction as applyAction,
   loadOverview,
 } from '@/api/backend-service'
+import { applicantNextSteps, feeHandlerNextSteps } from '@/domain/penalty_relief'
 import type { EntryRow } from '@/data/types'
+
+// 各模块“下一步能办什么”提示：申请人待确认、费用经办待冲账
+const DOMAIN_HINTS: Record<string, (rows: EntryRow[]) => string[]> = {
+  penalty_relief: applicantNextSteps,
+  fee_mgmt: feeHandlerNextSteps,
+}
 
 // 跨模块联动关系映射
 const CROSS_FLOW_MAP: Record<string, { label: string; targets: Array<{ key: string; name: string; desc: string }> }> = {
@@ -159,6 +170,10 @@ const CROSS_FLOW_MAP: Record<string, { label: string; targets: Array<{ key: stri
     label: '审核通过后联动报表逾期率',
     targets: [{ key: 'report', name: '报表统计', desc: '贷后检查联动逾期率更新' }],
   },
+  penalty_relief: {
+    label: '减免核准后生成费用冲账待办',
+    targets: [{ key: 'fee_mgmt', name: '费用管理', desc: '核准回执生成冲账待办，冲账后回写罚息单' }],
+  },
 }
 
 const props = defineProps<{ moduleKey: string }>()
@@ -186,6 +201,9 @@ const statusSummary = computed(() =>
   })),
 )
 
+// 当前模块的“下一步能办什么”提示
+const domainHints = computed(() => DOMAIN_HINTS[props.moduleKey]?.(rows.value) ?? [])
+
 // 跨模块联动数据
 const crossFlowData = computed(() => {
   const flow = CROSS_FLOW_MAP[props.moduleKey]
@@ -205,6 +223,7 @@ const crossFlowData = computed(() => {
             contract: '已生效',
             repayment: '逾期中',
             review_report: '已审核',
+            penalty_relief: '已核准',
           }
           return row.status === (triggers[props.moduleKey] || '')
         }).length,
